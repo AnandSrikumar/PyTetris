@@ -1,4 +1,5 @@
 import pygame
+import copy
 from .screen_loader import Screen
 from ..calculations.dims import *
 from ..services.read_files import read_json
@@ -22,6 +23,9 @@ class GameScreen(Screen):
     def load_shape_objects(self):
         shapes_file = self.constants['shapes']
         shapes_dict = read_json(shapes_file)
+
+        # Use a deep copy so rotation tests dont mess up the master template
+        shapes_copy = copy.deepcopy(shapes_dict)
         state = self.event_state.get_event_state()
         coords = self.event_state.get_menu_rectangles()[state] #GAME_GRID
         grid_coords = [x['rect'] for x in coords if x['name']=="GAME_GRID"][0]
@@ -31,7 +35,7 @@ class GameScreen(Screen):
         bag_of_seven = BagOfSeven(self.constants,
                                   self.event_state,
                                   self.screen,
-                                  shapes_dict,
+                                  shapes_copy, # Use the copy
                                   grid_coords)
         self.event_state.set_bag_of_7(bag_of_seven)
         return bag_of_seven
@@ -89,6 +93,48 @@ class GameScreen(Screen):
                                         text_surface.get_height())
         self.screen.blit(text_surface, name_coords)
         
+    def hold_piece_blit(self, color, block_size, font):
+        """Draw the hold piece container and display held piece if any."""
+        hold_container = self.game['hold_piece_container']
+        rows, cols = 4, 4
+        x, y = place_items_at_offset_percent(self.coords['cont_x']
+                                    ,self.coords['cont_y']
+                                    ,self.coords['cont_width'],
+                                    self.coords['cont_height'],
+                                    hold_container['x_off'],
+                                    hold_container['y_off'])
+        width = block_size * rows
+        height = block_size * cols
+
+        hold_label = self.game['hold_label']
+        x_t, y_t = place_items_at_offset_percent(self.coords['cont_x']
+                                ,self.coords['cont_y']
+                                ,self.coords['cont_width'],
+                                self.coords['cont_height'],
+                                hold_label['x_off'],
+                                hold_label['y_off'])
+        pygame.draw.rect(self.screen, hold_container['color'],
+                         (x, y, width, height),
+                         width=2)
+        self.rectangles.append({"rect":pygame.Rect(x, y, width, height),
+                               "name":'HOLD_PIECE_CONTAINER'})
+        text_surface = font.render('HOLD', True, color)
+        self.screen.blit(text_surface, (x_t, y_t))
+        
+        # Display held piece if exists
+        held_piece = self.event_state.get_held_piece()
+        if held_piece is not None:
+            self._display_held_piece(held_piece, x, y, width, height, block_size)
+
+    def _display_held_piece(self, held_piece, cont_x, cont_y, cont_width, cont_height, block_size):
+        """Render the held piece inside the hold container."""
+        shape = held_piece.shape_rotation[held_piece.shape_name][0]  # Always rotation 0
+        BLACK = held_piece.shape_rotation['BLACK']
+        BLOCK_SIZE = block_size // 2
+        x_off, y_off = 0.2, 0.2
+        x, y = place_items_at_offset_percent(cont_x, cont_y, cont_width, cont_height, x_off, y_off)
+        held_piece.draw_shape(shape=shape, BLACK=BLACK, BLOCK_SIZE=BLOCK_SIZE, x=x, y=y)
+
     def shape_blit(self, color, block_size, font):
         next_shapes_container = self.game['next_shapes_container']
         rows, cols = 8, 8
@@ -129,27 +175,42 @@ class GameScreen(Screen):
 
 
     def game_object_blit(self, grid_rows, font, color):
+        # Handle Pause State
         if self.event_state.get_pause():
             self.pause_text_blit(font, color)
             return
+
+        # Check for Game Over
         self.game_over_state_change()
+        if self.event_state.get_event_state() == 3: # Game Over state
+            return
+
         curr_shape = self.event_state.get_current_shape()
         b7 = self.event_state.get_bag_of_7()
-        if curr_shape is None:
-            b7 = self.load_shape_objects()
-            b7.load_seven(grid_rows[0])
-            b7.append_queue()
-            shape = b7.get_queue_element()
-            self.event_state.set_current_shape(shape)
-        
-        if len(b7.seven) == 0:
-            b7.load_seven(grid_rows[0])
-        
-        if curr_shape == -1:
-            shape = b7.get_queue_element()
-            self.event_state.set_current_shape(shape)
 
-        self.event_state.get_current_shape().draw_shape()
+        # If no shape exists, get one from the bag
+        if curr_shape is None or curr_shape == -1:
+            if b7 is None:
+                b7 = self.load_shape_objects()
+    
+            curr_shape = b7.get_queue_element(grid_rows[0])
+            self.event_state.set_current_shape(curr_shape)
+
+        # Drawing Logic
+        if curr_shape and curr_shape != -1:
+            # prevent NoneType error
+            if curr_shape.all_rects is None:
+                shape_layout = curr_shape.shape_rotation[curr_shape.shape_name][curr_shape.current_rotation % 4]
+                curr_shape._create_block_rects(shape_layout, curr_shape.coords[0], curr_shape.coords[1], self.constants['BLOCK_SIZE'])
+
+            # Draw Ghost First 
+            ghost_row = curr_shape.get_ghost_grid_row(grid_rows)
+            # Find the actual Y pixel coordinate for that ghost row
+            ghost_y = grid_rows[ghost_row][curr_shape.current_grid_col]['coords']['y']
+            self.draw_ghost_shape(curr_shape, curr_shape.coords[0], ghost_y)
+
+            # Draw Active Piece Second 
+            curr_shape.draw_shape()
 
     def next_shapes_blit(self):
         b7 = self.event_state.get_bag_of_7()
@@ -166,7 +227,7 @@ class GameScreen(Screen):
     
     def movements(self, grid_rows):
         current_shape = self.event_state.get_current_shape()
-        if current_shape == -1:
+        if current_shape is None and -1:
             return
         current_shape.move_shape_down(grid_rows)
         current_shape.move_shape_horizontal(grid_rows)
@@ -190,12 +251,36 @@ class GameScreen(Screen):
                                  (x, y, block_size, block_size),
                                  1
                                  )
-                
+    
+    # Draws a hollow version of the block using SRS color
+    def draw_ghost_shape(self, shape_obj, x, y):
+        """Draws a hollow ghost piece with a Y-origin correction."""
+        BLOCK_SIZE = self.constants['BLOCK_SIZE']
+        color = shape_obj.block_color
+        shape_layout = shape_obj.shape_rotation[shape_obj.shape_name][shape_obj.current_rotation % 4]
+
+        # Lift the drawing origin up by 2 blocks to align 
+        drawing_y = y - (1 * BLOCK_SIZE)
+
+        for row_idx, row in enumerate(shape_layout):
+            for col_idx, block in enumerate(row):
+                if block == 1:
+                    # Calculate block specific coordinates
+                    rect_x = x + (col_idx * BLOCK_SIZE)
+                    rect_y = drawing_y + (row_idx * BLOCK_SIZE)
+                    
+                    # Draw hollow rectangle (width=2)
+                    pygame.draw.rect(self.screen, color, (rect_x, rect_y, BLOCK_SIZE, BLOCK_SIZE), 2)
+
+
     def preloader(self):
         existing_rects = self.event_state.get_menu_rectangles().get(4)
         if not self.rectangle_menu_set or existing_rects is None:
             self.event_state.set_menu_rectangles(self.rectangles,
                                         self.event_state.get_event_state())
+            
+            # Force a fresh bag and grid when the game starts/restarts
+            self.load_shape_objects()
             gmatrix = GridMatrix(self.constants, self.event_state)
             gmatrix.load_grid()
             self.rectangle_menu_set = True
@@ -219,6 +304,7 @@ class GameScreen(Screen):
         self.scores_blit(font, color)
         self.grid_blit(grid_boundary_color, block_size)
         self.shape_blit(color, block_size, font)
+        self.hold_piece_blit(color, block_size, font)
         self.grid_exit_blit(color, font)
         self.preloader()
         grid_rows = self.event_state.get_grid_matrix()
@@ -227,7 +313,7 @@ class GameScreen(Screen):
             return
         self.draw_existing_shapes(grid_rows)
         self.movements(grid_rows)
-        self.next_shapes_blit()
+        self.next_shapes_blit()    
         self.event_state.set_game_over(detect_game_over(grid_rows))
         lc = detect_line_complete(grid_rows, self.event_state, self.constants)
         self.event_state.set_line_complete(lc)

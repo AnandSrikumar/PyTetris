@@ -20,6 +20,18 @@ class Shape:
         self.current_grid_row = 0
         self.current_grid_col = curr_grid_col
       
+    def reset_to_spawn(self, grid_cells):
+        """Reset piece to spawn position and rotation 0 for hold mechanic."""
+        self.current_rotation = 0
+        self.current_grid_row = 0
+        # Reset to center spawn column (typically column 4 for 10-wide grid)
+        spawn_col = (len(grid_cells[0]) // 2) - 1 if len(grid_cells) > 0 and len(grid_cells[0]) > 0 else 4
+        self.current_grid_col = spawn_col
+        if len(grid_cells) > 0 and len(grid_cells[0]) > spawn_col:
+            self.coords[0] = grid_cells[0][spawn_col]['coords']['x']
+            self.coords[1] = grid_cells[0][spawn_col]['coords']['y']
+
+
     def increment_current_rotation(self):
         new_rot = self.current_rotation + 1
         shape = self.shape_rotation[self.shape_name][new_rot%4]
@@ -63,6 +75,38 @@ class Shape:
                                     BLOCK_SIZE, BLOCK_SIZE)
                     )
         self.all_rects = all_rects
+
+    def decrement_current_rotation(self):
+        new_rot = self.current_rotation - 1
+        shape = self.shape_rotation[self.shape_name][new_rot % 4]
+
+        BLOCK_SIZE = self.constants['BLOCK_SIZE']
+        x, y = self.coords
+
+        # Temporarily build rects for collision testing
+        self._create_block_rects(shape, x, y, BLOCK_SIZE)
+        locs = self._get_shape_block_idx()
+        grid_cells = self.event_state.get_grid_matrix()
+
+        for loc in locs:
+            row = loc['row']
+            col = loc['col']
+
+            # Out of bounds checks
+            if row < 0 or col < 0:
+                return
+            if row >= len(grid_cells):
+                return
+            if col >= len(grid_cells[0]):
+                return
+
+            # Collision check
+            if grid_cells[row][col]['val'] == 1:
+                return
+
+        # If valid, apply rotation
+        self.current_rotation -= 1
+
 
     def _adjust_rotation(self, shape, x, y, BLOCK_SIZE):
         self._create_block_rects(shape, x, y, BLOCK_SIZE)
@@ -113,18 +157,23 @@ class Shape:
                         BLOCK_SIZE=BLOCK_SIZE,
                         x=x, y=y)
         
-    def _get_shape_block_idx(self):
+    def _get_shape_block_idx(self, rects=None):
         block_size = self.constants['BLOCK_SIZE']
         locs = []
-        for rect in self.all_rects:
+
+        target_rects = rects if rects is not None else self.all_rects
+        if target_rects is None:
+            return []
+        
+        for rect in target_rects:
             gx, gy, _, _ = self.event_state.get_game_grid_coords()
             x_loc = (rect.x - gx)//block_size
             y_loc = ((rect.y - gy)//block_size)+2
             locs.append({"row":y_loc, 'col':x_loc})
         return locs
     
-    def _is_block_collided_down(self, grid_cells):
-        shape_block_locs = self._get_shape_block_idx()
+    def _is_block_collided_down(self, grid_cells, rects=None):
+        shape_block_locs = self._get_shape_block_idx(rects=rects)
         for loc in shape_block_locs:
             row = loc['row']
             col = loc['col']
@@ -170,6 +219,7 @@ class Shape:
         event_state.set_prev_movement(elapsed_seconds-movement_delay)
         event_state.set_current_shape(-1)
         event_state.set_existing_shapes(current_shape)
+        event_state.set_can_hold(True)  # Re-enable hold for next piece
         score_calculator(self.event_state, self.constants)
         
     def move_shape_down(self, grid_cells):
@@ -213,4 +263,63 @@ class Shape:
                                   [self.current_grid_col]['coords']['x']
         event_state.set_prev_horiz_movement(elapsed_seconds)
         
+    
+    # Instant Drop Function: Teleports a piece to the lowest valid position and locks it
+    def instant_drop(self, grid_cells):
+        _, y_blocks = get_x_y_block_count(self)
         
+        # Keep moving while the path is clear (returns True) and we haven't hit the bottom boundary
+        while self._is_block_collided_down(grid_cells) and (self.current_grid_row + y_blocks < len(grid_cells)):
+            self.current_grid_row += 1
+            
+            # Update pixel Y coordinate
+            self.coords[1] = grid_cells[self.current_grid_row][self.current_grid_col]['coords']['y']
+            
+            BLOCK_SIZE = self.constants['BLOCK_SIZE']
+            shape = self.shape_rotation[self.shape_name][self.current_rotation % 4]
+            self._create_block_rects(shape, self.coords[0], self.coords[1], BLOCK_SIZE)
+
+        # Lock it in by adding piece to the grid and triggering next spawn
+        elapsed = self.event_state.get_elapsed_seconds()
+        delay = self.event_state.get_movement_delay()
+        self._add_shape_to_existing(self.event_state, elapsed, delay, self, grid_cells)
+
+    
+    def get_ghost_grid_row(self, grid_cells):
+        BLOCK_SIZE = self.constants['BLOCK_SIZE']
+        shape = self.shape_rotation[self.shape_name][self.current_rotation % 4]
+        
+        if self.all_rects is None:
+            self._create_block_rects(shape, self.coords[0], self.coords[1], BLOCK_SIZE)
+
+        # Generate test rects without overwriting the real ones
+        def get_test_rects(test_y):
+            all_rects = []
+            for r_idx, row in enumerate(shape):
+                for c_idx, block in enumerate(row):
+                    if block == 1:
+                        all_rects.append(pygame.Rect(self.coords[0] + c_idx * BLOCK_SIZE,
+                                                    test_y + r_idx * BLOCK_SIZE,
+                                                    BLOCK_SIZE, BLOCK_SIZE))
+            return all_rects
+
+        test_row = self.current_grid_row
+        _, y_blocks = get_x_y_block_count(self)
+        grid_height = len(grid_cells)
+
+        while (test_row + y_blocks < grid_height):
+            next_row = test_row + 1
+            temp_y = grid_cells[next_row][self.current_grid_col]['coords']['y']
+            
+            # Pass results to the collision checker
+            test_rects = get_test_rects(temp_y)
+            if self._is_block_collided_down(grid_cells, rects=test_rects):
+                test_row = next_row
+            else:
+                break
+        
+        final_ghost_row = test_row + 2
+        if (final_ghost_row + y_blocks) > grid_height:
+            final_ghost_row = grid_height - y_blocks
+            
+        return final_ghost_row

@@ -20,10 +20,31 @@ class GameRunner:
         self.gui_collisions = GuiCollisions(constants, self.event_variable)
         self.event_handle = event_handler.EventHandle(self.event_variable,
                                                     self.gui_collisions, constants)
+        self.previous_state = None  
 
     def pygame_initializer(self):
         pygame.init()
-        self.screen = pygame.display.set_mode((self.SCREEN_WIDTH, self.SCREEN_HEIGHT), pygame.FULLSCREEN)
+        # Initialize and play background music
+
+        # Dynamic Window Scaling: Get the actual resolution of the computers screen
+        monitor_info = pygame.display.Info()
+        monitor_h = monitor_info.current_h
+
+        # If the height from the constants are too big for the monitor, scale it down
+        if self.SCREEN_HEIGHT > int(monitor_h * 0.85):
+            print(f"Original resolution ({self.SCREEN_HEIGHT}) too large for screen. Scaling down.")
+            self.SCREEN_HEIGHT = int(monitor_h * 0.85)
+            self.SCREEN_WIDTH = int(self.SCREEN_HEIGHT * 1.33)
+
+        pygame.mixer.init()
+        try:
+            pygame.mixer.music.load('assets/music/background_music.mp3')
+            pygame.mixer.music.set_volume(0.5)  # Set volume to 50%
+        except pygame.error as e:
+            print(f"Could not load music: {e}")
+
+        # Set game screen to match computer res because its too big on my Mac (Abel)
+        self.screen = pygame.display.set_mode((self.SCREEN_WIDTH, self.SCREEN_HEIGHT), pygame.SHOWN)
         self.game_screen = GameScreen(self.screen, constants, self.event_variable,
                                       )
         self.states = StateLoader(constants, self.event_variable, self.screen)
@@ -50,8 +71,33 @@ class GameRunner:
         clock = pygame.time.Clock()  # Create a Clock object
         FPS = self.event_variable.get_fps()
         start_time = pygame.time.get_ticks()  # Get start time in milliseconds
+        previous_pause_state = False 
         while self.event_variable.get_running():
             self.events()
+            # Check for pause state changes
+            current_pause_state = self.event_variable.get_pause()
+            if current_pause_state != previous_pause_state:
+                if current_pause_state:
+                    # Game was paused - pause music
+                    pygame.mixer.music.pause()
+                else:
+                    # Game was unpaused - unpause music
+                    pygame.mixer.music.unpause()
+                previous_pause_state = current_pause_state
+            # Check for state changes and handle music
+            current_state = self.event_variable.get_event_state()
+            if current_state != self.previous_state:
+                if current_state == 4 and self.previous_state in [0, 3, None]:
+                    # Starting a new game - restart music from beginning
+                    pygame.mixer.music.stop()
+                    pygame.mixer.music.play(-1)
+                elif current_state == 3 and self.previous_state == 4:
+                    # Game ended - stop music
+                    pygame.mixer.music.stop()
+                elif current_state == 0 and self.previous_state == 4:
+                    # Returned to menu from game - stop music
+                    pygame.mixer.music.stop()
+                self.previous_state = current_state
             self.screen.fill(self.background_color)
             self.game_screen.draw_game_container(self.game_container_color)
             self.game_screen.draw_boundaries()
